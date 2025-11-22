@@ -1,0 +1,168 @@
+id: uk_paid_price
+namespace: uk_paid_price_project
+
+concurrency:
+  limit: 1
+
+
+pluginDefaults:
+  - type: io.kestra.plugin.jdbc.postgresql
+    values:
+      url: jdbc:postgresql://postgres_kestra:5432/kestraDB 
+      username: kestra
+      password: k3str4
+      
+
+variables:
+  year: "{% if trigger.date is defined %}{{ trigger.date | date('yyyy') }}{% else %}{{ now() | date('yyyy') }}{% endif %}"
+  file: "uk_pp_{{ vars.year }}.csv"
+  staging_table: "uk_pp_stage"
+  table: "uk_pp_main"
+  project_path: "C:\\Users\\Ammar\\docker-kestra"
+
+
+triggers:
+  - id: schedule
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "59 23 31 12 *"
+
+
+tasks:
+  - id: set_label
+    type: io.kestra.plugin.core.execution.Labels
+    labels:
+      key: "{{render(vars.file)}}"
+      value: "{{render(vars.year)}}"
+
+
+  - id: download_data
+    type: io.kestra.plugin.core.http.Download
+    uri: http://prod.publicdata.landregistry.gov.uk.s3-website-eu-west-1.amazonaws.com/pp-{{render(vars.year)}}.csv
+
+
+
+  - id: create_table
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    sql: |
+      CREATE TABLE IF NOT EXISTS {{render(vars.table)}} (
+      unique_row_id text,
+      transaction_id text,
+      price double precision,
+      date_of_transfer DATE,
+      postcode text,
+      property_type text,
+      old_new text,
+      duration text,
+      paon text,
+      saon text,
+      street text,
+      locality text,
+      town_city text,
+      district text,
+      county text,
+      ppd_category_type text,
+      record_status text
+      );
+
+
+  - id: create_staging_table
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    sql: |
+      CREATE TABLE IF NOT EXISTS {{render(vars.staging_table)}} (
+      unique_row_id text,
+      transaction_id text,
+      price double precision,
+      date_of_transfer DATE,
+      postcode text,
+      property_type text,
+      old_new text,
+      duration text,
+      paon text,
+      saon text,
+      street text,
+      locality text,
+      town_city text,
+      district text,
+      county text,
+      ppd_category_type text,
+      record_status text
+      );
+
+
+
+  - id: truncate_staging_table
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    sql: |
+      TRUNCATE TABLE {{render(vars.staging_table)}}
+
+
+  - id: load_data_to_staging
+    type: io.kestra.plugin.jdbc.postgresql.CopyIn
+    format: CSV
+    from: "{{ outputs.download_data.uri }}"
+    table: "{{render(vars.staging_table)}}"
+    header: false
+    columns: [transaction_id, price, date_of_transfer, postcode, property_type, old_new, duration, paon, saon, street, locality, town_city, district, county, ppd_category_type, record_status]
+
+
+  - id: add_unique_id
+    type: io.kestra.plugin.jdbc.postgresql.Query
+    sql: |
+      UPDATE {{render(vars.staging_table)}}
+      SET
+        unique_row_id=md5(
+
+          COALESCE(CAST(transaction_id AS TEXT),'') ||
+          COALESCE(CAST(price AS TEXT),'') ||
+          COALESCE(CAST(date_of_transfer AS TEXT),'') ||
+          COALESCE(CAST(postcode AS TEXT),'') 
+        );
+
+
+
+  - id: merge_data
+    type: io.kestra.plugin.jdbc.postgresql.Queries
+    sql: |
+      MERGE INTO {{render(vars.table)}} AS T
+      USING {{render(vars.staging_table)}} AS S
+      ON T.unique_row_id = S.unique_row_id
+      WHEN NOT MATCHED THEN
+        INSERT (
+        unique_row_id, transaction_id, price, date_of_transfer, postcode,
+        property_type, old_new, duration, paon, saon, street,
+        locality, town_city, district, county, ppd_category_type,
+        record_status
+        )
+        VALUES (
+        S.unique_row_id, S.transaction_id, S.price, S.date_of_transfer, S.postcode,
+        S.property_type, S.old_new, S.duration, S.paon, S.saon, S.street,
+        S.locality, S.town_city, S.district, S.county, S.ppd_category_type,
+        S.record_status
+        );
+  
+
+
+  - id: run_transformations
+    type: io.kestra.plugin.scripts.python.Commands
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      image: python:3.11-slim
+      networkMode: docker-kestra_kestra-network
+      volumes:
+        - "/tmp/kestra-wd:/tmp/kestra-wd"
+        - "{{vars.project_path}}\\app:/scripts"
+    beforeCommands:
+      - pip install pandas psycopg2-binary sqlalchemy --quiet
+    commands:
+      - python /scripts/transformations.py
+
+
+  - id: purge_files
+    type: io.kestra.plugin.core.storage.PurgeCurrentExecutionFiles
+
+
+
+
+
+
+    
